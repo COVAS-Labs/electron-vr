@@ -29,6 +29,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <iterator>
@@ -41,13 +42,21 @@
 #include <vector>
 
 #include "../openxr_api_layer_protocol_linux.h"
+#include "cylinder_prototype.h"
 
 namespace {
 using namespace electron_vr::openxr_layer_linux;
+using electron_vr::openxr_layer::CreateInstanceWithCylinderPrototype;
+using electron_vr::openxr_layer::CylinderSubmissionState;
+using electron_vr::openxr_layer::SubmitPrototypeOverlay;
 
 constexpr char kLayerName[] = "XR_APILAYER_ELECTRON_VR_overlay";
 constexpr auto kMinimumCopyInterval = std::chrono::milliseconds(33);
 constexpr auto kMaximumFrameWait = std::chrono::milliseconds(500);
+
+void LogCylinderPrototype(const char* message, XrResult result) noexcept {
+  std::fprintf(stderr, "[electron-vr cylinder] %s result=%d\n", message, static_cast<int>(result));
+}
 
 struct Dispatch {
   PFN_xrDestroyInstance DestroyInstance = nullptr;
@@ -76,6 +85,7 @@ struct InstanceState {
   std::string application_name;
   std::string runtime_name;
   uint64_t runtime_version = 0;
+  bool cylinder_enabled = false;
 };
 
 struct SessionState {
@@ -121,6 +131,7 @@ struct SessionState {
   uint32_t image_index = 0;
   uint64_t rendered_generation = 0;
   bool graphics_initialized = false;
+  CylinderSubmissionState cylinder_submission;
 };
 
 struct FrameState {
@@ -1121,11 +1132,10 @@ XrResult XRAPI_CALL LayerEndFrame(XrSession session, const XrFrameEndInfo* info)
     quad.pose.orientation = {snapshot.rotation[0]/length, snapshot.rotation[1]/length, snapshot.rotation[2]/length, snapshot.rotation[3]/length};
     quad.pose.position = {snapshot.position[0], snapshot.position[1], snapshot.position[2]};
     quad.size = {snapshot.size_meters, snapshot.size_meters * snapshot.height / snapshot.width};
-    std::vector<const XrCompositionLayerBaseHeader*> layers;
-    if (info->layerCount > 0) layers.assign(info->layers, info->layers + info->layerCount);
-    layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad));
-    XrFrameEndInfo modified = *info; modified.layerCount = layers.size(); modified.layers = layers.data();
-    return state->instance->dispatch.EndFrame(session, &modified);
+    const bool cylinder_enabled = state->instance->cylinder_enabled &&
+      state->graphics_api == SessionState::GraphicsApi::kVulkan && snapshot.placement_mode == PlacementMode::kWorld;
+    return SubmitPrototypeOverlay(state->instance->dispatch.EndFrame, session, *info, quad,
+      cylinder_enabled, state->cylinder_submission, LogCylinderPrototype);
   } catch (...) { auto state = Session(session); return state ? state->instance->dispatch.EndFrame(session, info) : XR_ERROR_RUNTIME_FAILURE; }
 }
 
@@ -1159,8 +1169,13 @@ XrResult XRAPI_CALL LayerCreateApiLayerInstance(const XrInstanceCreateInfo* info
         next->structType != XR_LOADER_INTERFACE_STRUCT_API_LAYER_NEXT_INFO || std::strcmp(next->layerName, kLayerName) ||
         !next->nextGetInstanceProcAddr || !next->nextCreateApiLayerInstance) return XR_ERROR_INITIALIZATION_FAILED;
     XrApiLayerCreateInfo downstream = *layer; downstream.nextInfo = next->next;
-    const XrResult result = next->nextCreateApiLayerInstance(info, &downstream, instance); if (XR_FAILED(result)) return result;
-    auto state = std::make_shared<InstanceState>(); state->instance = *instance; state->next_gipa = next->nextGetInstanceProcAddr;
+    auto state = std::make_shared<InstanceState>();
+    const char* cylinder = std::getenv("ELECTRON_VR_OPENXR_CYLINDER_PROTOTYPE");
+    const XrResult result = cylinder != nullptr && std::strcmp(cylinder, "1") == 0
+      ? CreateInstanceWithCylinderPrototype(info, *next, downstream, instance, state->cylinder_enabled, LogCylinderPrototype)
+      : next->nextCreateApiLayerInstance(info, &downstream, instance);
+    if (XR_FAILED(result)) return result;
+    state->instance = *instance; state->next_gipa = next->nextGetInstanceProcAddr;
     state->application_name = info->applicationInfo.applicationName;
     if (!LoadDispatch(state)) { PFN_xrVoidFunction destroy = nullptr; state->next_gipa(*instance, "xrDestroyInstance", &destroy); if (destroy) reinterpret_cast<PFN_xrDestroyInstance>(destroy)(*instance); return XR_ERROR_INITIALIZATION_FAILED; }
     Load(state, "xrCreateVulkanDeviceKHR", &state->dispatch.CreateVulkanDeviceKHR);

@@ -8,7 +8,9 @@
 #include <openxr/openxr_loader_negotiation.h>
 
 #include "../openxr_api_layer_protocol_linux.h"
+#include "cylinder_prototype.h"
 
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <string>
@@ -21,6 +23,8 @@ constexpr char kLayerName[] = "XR_APILAYER_ELECTRON_VR_overlay";
 XrInstance g_instance = reinterpret_cast<XrInstance>(0x1001);
 XrSession g_session = reinterpret_cast<XrSession>(0x2001);
 const XrFrameEndInfo* g_frame = nullptr;
+std::vector<bool> g_cylinder_requests;
+bool g_reject_cylinder = false;
 
 #define STUB(name, signature) XrResult XRAPI_CALL name signature { return XR_SUCCESS; }
 STUB(DestroyInstance, (XrInstance))
@@ -44,10 +48,17 @@ XrResult XRAPI_CALL EnumerateSpaces(XrSession, uint32_t capacity, uint32_t* coun
 XrResult XRAPI_CALL EnumerateFormats(XrSession, uint32_t, uint32_t* count, int64_t*) { *count = 0; return XR_SUCCESS; }
 XrResult XRAPI_CALL EnumerateImages(XrSwapchain, uint32_t, uint32_t* count, XrSwapchainImageBaseHeader*) { *count = 0; return XR_SUCCESS; }
 XrResult XRAPI_CALL EndFrame(XrSession, const XrFrameEndInfo* frame) { g_frame = frame; return XR_SUCCESS; }
+XrResult XRAPI_CALL EnumerateExtensions(const char*, uint32_t capacity, uint32_t* count,
+    XrExtensionProperties* extensions) {
+  *count = 1;
+  if (capacity > 0) std::strcpy(extensions[0].extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+  return XR_SUCCESS;
+}
 
 XrResult XRAPI_CALL Gipa(XrInstance, const char* name, PFN_xrVoidFunction* output) {
   struct Entry { const char* name; PFN_xrVoidFunction function; };
   const Entry entries[] = {
+    {"xrEnumerateInstanceExtensionProperties", reinterpret_cast<PFN_xrVoidFunction>(EnumerateExtensions)},
     {"xrDestroyInstance", reinterpret_cast<PFN_xrVoidFunction>(DestroyInstance)}, {"xrGetSystemProperties", reinterpret_cast<PFN_xrVoidFunction>(GetSystemProperties)},
     {"xrGetInstanceProperties", reinterpret_cast<PFN_xrVoidFunction>(GetInstanceProperties)},
     {"xrCreateSession", reinterpret_cast<PFN_xrVoidFunction>(CreateSession)}, {"xrDestroySession", reinterpret_cast<PFN_xrVoidFunction>(DestroySession)},
@@ -60,10 +71,75 @@ XrResult XRAPI_CALL Gipa(XrInstance, const char* name, PFN_xrVoidFunction* outpu
   for (const auto& entry : entries) if (!std::strcmp(name, entry.name)) { *output = entry.function; return XR_SUCCESS; }
   return XR_ERROR_FUNCTION_UNSUPPORTED;
 }
-XrResult XRAPI_CALL CreateInstance(const XrInstanceCreateInfo*, const XrApiLayerCreateInfo* layer, XrInstance* instance) {
-  if (layer->nextInfo != nullptr) return XR_ERROR_VALIDATION_FAILURE; *instance = g_instance; return XR_SUCCESS;
+XrResult XRAPI_CALL CreateInstance(const XrInstanceCreateInfo* info, const XrApiLayerCreateInfo* layer, XrInstance* instance) {
+  if (layer->nextInfo != nullptr) return XR_ERROR_VALIDATION_FAILURE;
+  const bool requests_cylinder = electron_vr::openxr_layer::HasEnabledExtension(info, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+  g_cylinder_requests.push_back(requests_cylinder);
+  if (requests_cylinder && g_reject_cylinder) return XR_ERROR_EXTENSION_NOT_PRESENT;
+  *instance = g_instance;
+  return XR_SUCCESS;
 }
 bool Expect(bool value, const char* message) { if (!value) std::cerr << "FAILED: " << message << '\n'; return value; }
+
+bool TestCylinderNegotiation(const XrNegotiateApiLayerRequest& request, const XrInstanceCreateInfo& create,
+    const XrApiLayerCreateInfo& layer) {
+  constexpr char opt_in[] = "ELECTRON_VR_OPENXR_CYLINDER_PROTOTYPE";
+  const auto test_instance = [&](const std::vector<bool>& expected, const char* message) {
+    g_cylinder_requests.clear();
+    XrInstance instance = XR_NULL_HANDLE;
+    const auto result = request.createApiLayerInstance(&create, &layer, &instance);
+    bool passed = Expect(result == XR_SUCCESS && g_cylinder_requests == expected, message);
+    if (XR_SUCCEEDED(result)) {
+      PFN_xrVoidFunction destroy = nullptr;
+      passed &= Expect(request.getInstanceProcAddr(instance, "xrDestroyInstance", &destroy) == XR_SUCCESS &&
+        destroy && reinterpret_cast<PFN_xrDestroyInstance>(destroy)(instance) == XR_SUCCESS, "destroys cylinder test instance");
+    }
+    return passed;
+  };
+  if (!Expect(unsetenv(opt_in) == 0, "can clear the cylinder opt-in")) return false;
+  bool passed = test_instance({false}, "Linux does not request the cylinder by default");
+  if (!Expect(setenv(opt_in, "1", 1) == 0, "can enable the cylinder opt-in")) return false;
+  passed &= test_instance({true}, "Linux opt-in requests the advertised cylinder");
+  g_reject_cylinder = true;
+  passed &= test_instance({true, false}, "Linux retries instance creation without a rejected addition");
+  g_reject_cylinder = false;
+  return Expect(unsetenv(opt_in) == 0, "restores flat mode") && passed;
+}
+
+bool TestCylinderSubmission() {
+  using namespace electron_vr::openxr_layer;
+  XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+  const auto* layer = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+  XrFrameEndInfo frame{XR_TYPE_FRAME_END_INFO};
+  frame.layerCount = 1;
+  frame.layers = &layer;
+  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  quad.size = {2.4f, 1.35f};
+  quad.pose.orientation.w = 1.0f;
+  quad.subImage.swapchain = reinterpret_cast<XrSwapchain>(0x4001);
+  static std::vector<XrStructureType> submitted_shapes;
+  const auto submit = [](XrSession, const XrFrameEndInfo* info) {
+    if (info->layerCount != 2 || info->layers[0]->type != XR_TYPE_COMPOSITION_LAYER_PROJECTION)
+      return XR_ERROR_VALIDATION_FAILURE;
+    const auto* overlay = info->layers[1];
+    submitted_shapes.push_back(overlay->type);
+    if (overlay->type == XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR) {
+      const auto* cylinder = reinterpret_cast<const XrCompositionLayerCylinderKHR*>(overlay);
+      return cylinder->subImage.swapchain == reinterpret_cast<XrSwapchain>(0x4001)
+        ? XR_ERROR_LAYER_INVALID : XR_ERROR_VALIDATION_FAILURE;
+    }
+    return XR_SUCCESS;
+  };
+  CylinderSubmissionState state;
+  const auto log = [](const char*, XrResult) {};
+  bool passed = Expect(SubmitPrototypeOverlay(submit, g_session, frame, quad, true, state, log) == XR_ERROR_LAYER_INVALID &&
+    submitted_shapes == std::vector<XrStructureType>{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR},
+    "cylinder reuses the flat texture and does not resubmit a rejected frame");
+  passed &= Expect(SubmitPrototypeOverlay(submit, g_session, frame, quad, true, state, log) == XR_SUCCESS &&
+    submitted_shapes == std::vector<XrStructureType>{XR_TYPE_COMPOSITION_LAYER_CYLINDER_KHR, XR_TYPE_COMPOSITION_LAYER_QUAD},
+    "the next frame uses the quad after cylinder rejection");
+  return passed;
+}
 
 bool TestAbstractCompanionAddress() {
   sockaddr_un address{};
@@ -126,6 +202,8 @@ int main(int argc, char** argv) {
   std::strncpy(next.layerName, kLayerName, sizeof(next.layerName)-1); next.nextGetInstanceProcAddr = Gipa; next.nextCreateApiLayerInstance = CreateInstance;
   XrApiLayerCreateInfo layer{XR_LOADER_INTERFACE_STRUCT_API_LAYER_CREATE_INFO, 1, sizeof(layer)}; layer.nextInfo = &next;
   XrInstanceCreateInfo create{XR_TYPE_INSTANCE_CREATE_INFO}; std::strncpy(create.applicationInfo.applicationName, "linux-ci", XR_MAX_APPLICATION_NAME_SIZE-1);
+  passed &= TestCylinderNegotiation(request, create, layer);
+  passed &= TestCylinderSubmission();
   XrInstance instance = XR_NULL_HANDLE; passed &= Expect(request.createApiLayerInstance(&create, &layer, &instance) == XR_SUCCESS, "chains instance");
   PFN_xrVoidFunction function = nullptr; request.getInstanceProcAddr(instance, "xrCreateSession", &function);
   XrSessionCreateInfo session_info{XR_TYPE_SESSION_CREATE_INFO}; session_info.systemId = 1; XrSession session = XR_NULL_HANDLE;

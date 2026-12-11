@@ -75,7 +75,7 @@ When `XR_EXTX_overlay` is unavailable, Linux x64 can use the explicitly installe
 npx electron-vr-openxr-layer install
 ```
 
-The Linux layer supports Vulkan and desktop OpenGL Xlib sessions with one single-plane linear RGB DMA-BUF overlay. Vulkan DMA-BUF import has been exercised on Ubuntu 24.04 AMD RADV with Monado, `hello_xr -g Vulkan`, and Elite Dangerous through Proton; GLX retains its software snapshot fallback. Xcb, native Wayland host bindings, modifier-backed or multiplane buffers, and curvature are not yet supported.
+The Linux layer supports Vulkan and desktop OpenGL Xlib sessions with one single-plane linear RGB DMA-BUF overlay. Vulkan DMA-BUF import has been exercised on Ubuntu 24.04 AMD RADV with Monado, `hello_xr -g Vulkan`, and Elite Dangerous through Proton; GLX retains its software snapshot fallback. Xcb, native Wayland host bindings, and modifier-backed or multiplane buffers are not yet supported. API-layer curvature is not configurable through `setCurvature()`, but Vulkan hosts can opt in to the [experimental cylinder](../../README.md#experimental-cylinder-ab-test-in-elite-dangerous).
 
 The Linux companion uses a per-user abstract Unix socket. Steam/Proton and Flatpak processes that share a network namespace can connect without exposing a socket directory through Steam's filesystem sandbox. The connection still verifies the peer's user ID.
 
