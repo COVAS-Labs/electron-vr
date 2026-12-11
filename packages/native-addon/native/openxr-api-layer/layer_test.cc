@@ -18,12 +18,14 @@
 #include <openxr/openxr_loader_negotiation.h>
 #include <openxr/openxr_platform.h>
 
+#include <cmath>
 #include <cstring>
 #include <iostream>
 #include <string>
 #include <vector>
 
 #include "../openxr_api_layer_protocol.h"
+#include "cylinder_prototype.h"
 
 namespace {
 
@@ -39,6 +41,11 @@ uint32_t g_destroy_instance_calls = 0;
 uint32_t g_create_session_calls = 0;
 uint32_t g_destroy_session_calls = 0;
 uint32_t g_end_frame_calls = 0;
+bool g_advertise_cylinder = false;
+bool g_reject_cylinder = false;
+bool g_enumeration_available = true;
+bool g_reject_null_instance_enumeration = false;
+std::vector<uint32_t> g_cylinder_requests;
 
 bool Expect(bool condition, const char* message) {
   if (condition) return true;
@@ -124,11 +131,31 @@ XrResult XRAPI_CALL StubEndFrame(XrSession session, const XrFrameEndInfo* frame)
   return XR_SUCCESS;
 }
 
+XrResult XRAPI_CALL StubEnumerateExtensions(const char* layer, uint32_t capacity,
+    uint32_t* count, XrExtensionProperties* extensions) {
+  if (layer != nullptr || count == nullptr) return XR_ERROR_VALIDATION_FAILURE;
+  *count = g_advertise_cylinder ? 1 : 0;
+  if (*count != 0 && capacity > 0) {
+    if (extensions == nullptr || extensions[0].type != XR_TYPE_EXTENSION_PROPERTIES) return XR_ERROR_VALIDATION_FAILURE;
+    std::strcpy(extensions[0].extensionName, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME);
+    extensions[0].extensionVersion = XR_KHR_composition_layer_cylinder_SPEC_VERSION;
+  }
+  return XR_SUCCESS;
+}
+
 XrResult XRAPI_CALL StubGetInstanceProcAddr(
-    XrInstance,
+    XrInstance instance,
     const char* name,
     PFN_xrVoidFunction* function) {
   if (name == nullptr || function == nullptr) return XR_ERROR_VALIDATION_FAILURE;
+  if (instance == XR_NULL_HANDLE && g_reject_null_instance_enumeration &&
+      std::strcmp(name, "xrEnumerateInstanceExtensionProperties") == 0) {
+    return XR_ERROR_HANDLE_INVALID;
+  }
+  if (g_enumeration_available && std::strcmp(name, "xrEnumerateInstanceExtensionProperties") == 0) {
+    *function = reinterpret_cast<PFN_xrVoidFunction>(StubEnumerateExtensions);
+    return XR_SUCCESS;
+  }
   struct Entry {
     const char* name;
     PFN_xrVoidFunction function;
@@ -161,13 +188,23 @@ XrResult XRAPI_CALL StubGetInstanceProcAddr(
 }
 
 XrResult XRAPI_CALL StubCreateApiLayerInstance(
-    const XrInstanceCreateInfo*,
+    const XrInstanceCreateInfo* info,
     const XrApiLayerCreateInfo* layer_info,
     XrInstance* instance) {
   if (instance == nullptr || layer_info == nullptr || layer_info->nextInfo != nullptr) {
     return XR_ERROR_VALIDATION_FAILURE;
   }
   ++g_create_instance_calls;
+  uint32_t cylinders = 0;
+  bool has_graphics = false;
+  for (uint32_t i = 0; i < info->enabledExtensionCount; ++i) {
+    const char* name = info->enabledExtensionNames[i];
+    if (std::strcmp(name, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME) == 0) ++cylinders;
+    if (std::strcmp(name, XR_KHR_D3D12_ENABLE_EXTENSION_NAME) == 0) has_graphics = true;
+  }
+  g_cylinder_requests.push_back(cylinders);
+  if (!has_graphics) return XR_ERROR_VALIDATION_FAILURE;
+  if (g_reject_cylinder && cylinders != 0) return XR_ERROR_EXTENSION_NOT_PRESENT;
   *instance = g_instance;
   return XR_SUCCESS;
 }
@@ -178,6 +215,83 @@ std::wstring LayerPath() {
   std::wstring executable(path.data(), length);
   const size_t separator = executable.find_last_of(L"\\/");
   return executable.substr(0, separator + 1) + L"electron_vr_openxr_layer.dll";
+}
+
+bool TestCylinderGeometry() {
+  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+  quad.space = reinterpret_cast<XrSpace>(0x3001);
+  quad.subImage.swapchain = reinterpret_cast<XrSwapchain>(0x4001);
+  quad.subImage.imageRect.extent = {1920, 1080};
+  quad.pose = {{0.0f, std::sqrt(0.5f), 0.0f, std::sqrt(0.5f)}, {-2.0f, 1.4f, 0.0f}};
+  quad.size = {2.4f, 1.35f};
+  const auto cylinder = electron_vr::openxr_layer::MakePrototypeCylinder(quad);
+  if (!Expect(cylinder.has_value(), "valid 16:9 canvas produces a cylinder")) return false;
+  const auto close = [](float actual, float expected) { return std::abs(actual - expected) < 0.0001f; };
+  bool passed = Expect(
+    close(cylinder->centralAngle * (180.0f / 3.14159265f), 68.75494f),
+    "default 2.4 m canvas covers about 69 degrees on the 2 m cylinder");
+  passed &= Expect(close(cylinder->pose.position.x, 0.0f) && close(cylinder->pose.position.y, 1.4f) &&
+    close(cylinder->pose.position.z, 0.0f), "yaw rotates axis offset so the canvas midpoint stays fixed");
+  passed &= Expect(close(cylinder->radius * cylinder->centralAngle / cylinder->aspectRatio, quad.size.height),
+    "curving the canvas also preserves its height");
+  passed &= Expect(cylinder->space == quad.space && cylinder->layerFlags == quad.layerFlags &&
+    cylinder->subImage.swapchain == quad.subImage.swapchain, "cylinder reuses the tracked space and transparent texture");
+  quad.size.height = 0.0f;
+  passed &= Expect(!electron_vr::openxr_layer::MakePrototypeCylinder(quad),
+    "invalid aspect ratio falls back to the quad");
+  return passed;
+}
+
+bool TestCylinderNegotiation(const XrNegotiateApiLayerRequest& request, XrInstanceCreateInfo info,
+    const XrApiLayerCreateInfo& layer_info) {
+  bool passed = true;
+  std::strcpy(info.applicationInfo.applicationName, "Elite Dangerous (EDVR)");
+  const std::wstring dll = LayerPath();
+  const std::wstring marker = dll.substr(0, dll.find_last_of(L"\\/") + 1) + L"cylinder-prototype.enabled";
+  if (!Expect(GetFileAttributesW(marker.c_str()) == INVALID_FILE_ATTRIBUTES, "test marker does not already exist")) return false;
+
+  const auto test_instance = [&](const char* description, const std::vector<uint32_t>& expected) {
+    g_cylinder_requests.clear();
+    XrInstance instance = XR_NULL_HANDLE;
+    const XrResult result = request.createApiLayerInstance(&info, &layer_info, &instance);
+    passed &= Expect(result == XR_SUCCESS && g_cylinder_requests == expected, description);
+    if (XR_SUCCEEDED(result)) {
+      PFN_xrVoidFunction function = nullptr;
+      if (request.getInstanceProcAddr(instance, "xrDestroyInstance", &function) == XR_SUCCESS && function != nullptr) {
+        passed &= Expect(reinterpret_cast<PFN_xrDestroyInstance>(function)(instance) == XR_SUCCESS,
+          "destroy test instance");
+      } else {
+        passed &= Expect(false, "resolve xrDestroyInstance for test instance");
+      }
+    }
+  };
+  g_advertise_cylinder = true;
+  test_instance("default path does not request the available cylinder extension", {0});
+  const HANDLE marker_file = CreateFileW(marker.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (!Expect(marker_file != INVALID_HANDLE_VALUE, "test can create an opt-in beside the DLL")) return false;
+  CloseHandle(marker_file);
+  test_instance("prototype requests the advertised extension alongside existing extensions", {1});
+  g_reject_cylinder = true;
+  test_instance("a rejected addition retries with the original instance info", {1, 0});
+  g_reject_cylinder = false;
+  g_advertise_cylinder = false;
+  test_instance("unavailable extension leaves the instance untouched", {0});
+  g_advertise_cylinder = true;
+  g_reject_null_instance_enumeration = true;
+  test_instance("a null-instance enumeration failure probes the extension during instance creation", {1});
+  g_reject_cylinder = true;
+  test_instance("a null-instance query failure falls back when the runtime rejects the extension", {1, 0});
+  g_reject_cylinder = false;
+  g_reject_null_instance_enumeration = false;
+  g_enumeration_available = false;
+  test_instance("a layer hiding enumeration probes the extension during instance creation", {1});
+  const char* extensions[] = {XR_KHR_D3D12_ENABLE_EXTENSION_NAME, XR_KHR_COMPOSITION_LAYER_CYLINDER_EXTENSION_NAME};
+  info.enabledExtensionCount = 2;
+  info.enabledExtensionNames = extensions;
+  test_instance("an extension already requested by ED-UP is not appended again", {1});
+  passed &= Expect(DeleteFileW(marker.c_str()), "remove the marker created by this test");
+  return passed;
 }
 
 }  // namespace
@@ -314,6 +428,8 @@ int wmain() {
     reinterpret_cast<PFN_xrDestroyInstance>(function)(instance) == XR_SUCCESS && g_destroy_instance_calls == 1,
     "instance destruction passes through");
 
+  passed &= TestCylinderGeometry();
+  passed &= TestCylinderNegotiation(request, instance_info, layer_info);
   FreeLibrary(layer);
   if (passed) std::cout << "OpenXR API-layer negotiation and pass-through tests passed." << std::endl;
   return passed ? 0 : 1;

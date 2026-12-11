@@ -166,6 +166,48 @@ The API layer supports one flat quad in Windows x64 D3D11 and D3D12 OpenXR appli
 
 Runtime selection prefers a direct `XR_EXTX_overlay` session, then the installed and enabled API layer, then OpenVR, then mock. This path is compiled in Windows CI, but real runtime/game validation still requires a Windows VR machine.
 
+#### Experimental cylinder A/B test in Elite Dangerous (ED-UP)
+
+This branch's Windows DLL can bend the existing world-locked overlay into a 2 m
+radius cylinder without rebuilding the companion or modifying ED-UP. This is a
+test of composition, not a curvature setting: the ordinary API still reports
+curvature as unsupported. Leave distance at its neutral setting and turn off
+adaptive gaze sizing for the comparison, since the companion still uses flat
+hit-testing.
+
+On the test machine, close Elite and COVAS:NEXT, then open the test menu from a
+non-elevated PowerShell:
+
+```powershell
+& 'G:\covas\test-vr-cylinder.ps1'
+```
+
+1. **A (flat):** Pick **1**. The script backs up the installed Windows `0.8.9`
+   DLL, installs the prototype in flat mode, starts COVAS:NEXT and opens Elite's
+   Steam page. Click Play in Steam and choose the VR launch. In the
+   world-locked panels mode, show the chat on the left and the ship plans on
+   the right.
+2. **B (cylinder):** Close Elite, pick **2**, select the VR launch in Steam and
+   show the same panels. You can leave COVAS:NEXT running if the prototype is already
+   installed. The middle of the canvas should stay put and the sides should
+   wrap toward you.
+3. Pick **4** to read the log. On success it records `extension enabled` and
+   then `cylinder accepted at xrEndFrame` when a visible overlay is submitted.
+   If a layer blocks early extension discovery, the prototype checks support
+   during instance creation. If the extension is unavailable, the overlay
+   stays flat. If a cylinder submission fails, the log records the OpenXR
+   result and subsequent frames use a flat overlay for that session.
+
+To switch back to flat, close Elite and pick **1** again. To restore the stock
+integration, close Elite and COVAS:NEXT and pick **6**. You can also skip the
+menu:
+
+```powershell
+& 'G:\covas\test-vr-cylinder.ps1' -Action Cylindre -Demarrer
+& 'G:\covas\test-vr-cylinder.ps1' -Action Journal
+& 'G:\covas\test-vr-cylinder.ps1' -Action Restaurer
+```
+
 ### Position the overlay in VR space
 
 ```ts
