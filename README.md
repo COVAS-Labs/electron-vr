@@ -208,6 +208,11 @@ menu:
 & 'G:\covas\test-vr-cylinder.ps1' -Action Restaurer
 ```
 
+For an OBSMirror capture test, show **UI layers** in its Control Center. The
+OBSMirror cylinder-capture changes are maintained in the local
+`OpenXR-Layer-OBSMirror` worktree; the published v0.3.0-beta.15 does not yet
+include them.
+
 ### Position the overlay in VR space
 
 ```ts

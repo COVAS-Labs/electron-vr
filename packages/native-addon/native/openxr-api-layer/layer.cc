@@ -687,10 +687,9 @@ bool CreateOverlaySwapchain(SessionState& state, const OverlaySnapshot& snapshot
   if (std::find(formats.begin(), formats.end(), desired_format) == formats.end()) return false;
 
   XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-  info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-  if (state.graphics_api == GraphicsApi::kD3D12) {
-    info.usageFlags |= XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-  }
+  // Capture layers such as OBSMirror use color-attachment usage to identify UI textures.
+  info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
+                    XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
   info.format = desired_format;
   info.sampleCount = 1;
   info.width = snapshot.width;
@@ -698,7 +697,14 @@ bool CreateOverlaySwapchain(SessionState& state, const OverlaySnapshot& snapshot
   info.faceCount = 1;
   info.arraySize = 1;
   info.mipCount = 1;
-  if (XR_FAILED(dispatch.CreateSwapchain(state.session, &info, &state.swapchain))) return false;
+  XrResult result = dispatch.CreateSwapchain(state.session, &info, &state.swapchain);
+  if (state.graphics_api == GraphicsApi::kD3D11 &&
+      (result == XR_ERROR_FEATURE_UNSUPPORTED || result == XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED)) {
+    OutputDebugStringA("electron-vr: color-attachment usage rejected; retrying the D3D11 overlay without it.\n");
+    info.usageFlags &= ~XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    result = dispatch.CreateSwapchain(state.session, &info, &state.swapchain);
+  }
+  if (XR_FAILED(result)) return false;
 
   uint32_t image_count = 0;
   if (XR_FAILED(dispatch.EnumerateSwapchainImages(state.swapchain, 0, &image_count, nullptr)) || image_count == 0) {

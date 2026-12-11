@@ -610,6 +610,10 @@ void ServerThreadMain() {
         if (!WriteExact(pipe, &snapshot, sizeof(snapshot))) break;
         sent_revision = snapshot.revision;
       }
+      // Frame submission stops once the host exits, so detect the closed pipe
+      // without waiting for a write; otherwise the single pipe instance stays
+      // claimed and a restarted application can never reconnect.
+      if (!PeekNamedPipe(pipe, nullptr, 0, nullptr, nullptr, nullptr)) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
 
