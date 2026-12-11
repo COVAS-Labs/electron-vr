@@ -73,7 +73,7 @@ npx electron-vr-openxr-layer install
 npx electron-vr-openxr-layer status
 ```
 
-The Linux fallback supports Vulkan and desktop OpenGL Xlib host sessions with one single-plane linear RGB DMA-BUF quad. Vulkan hosts import the DMA-BUF on the host device, perform a fenced transfer into an OpenXR swapchain image, and acknowledge Electron only after completion; GLX hosts retain the immutable CPU snapshot and shared-context upload fallback. The Vulkan path has been exercised on Ubuntu 24.04 AMD RADV with Monado, `hello_xr -g Vulkan`, and Elite Dangerous through Proton. Xcb, deprecated OpenGL Wayland bindings, modifier-backed or multiplane buffers, and curvature are deferred and pass through unchanged. Use the same CLI with `enable`, `disable`, or `uninstall`; ordinary `npm install` never registers the layer.
+The Linux fallback supports Vulkan and desktop OpenGL Xlib host sessions with one single-plane linear RGB DMA-BUF quad. Vulkan hosts import the DMA-BUF on the host device, perform a fenced transfer into an OpenXR swapchain image, and acknowledge Electron only after completion; GLX hosts retain the immutable CPU snapshot and shared-context upload fallback. The Vulkan path has been exercised on Ubuntu 24.04 AMD RADV with Monado, `hello_xr -g Vulkan`, and Elite Dangerous through Proton. Xcb, deprecated OpenGL Wayland bindings, and modifier-backed or multiplane buffers are deferred. Configurable curvature is not supported by this path; see the [experimental cylinder test](#experimental-cylinder-ab-test-in-elite-dangerous) for the opt-in Vulkan prototype. Use the same CLI with `enable`, `disable`, or `uninstall`; ordinary `npm install` never registers the layer.
 
 The Linux companion communicates over a per-user abstract Unix socket, which works across Flatpak and Steam Runtime filesystem namespaces when they share the network namespace. In addition to `hello_xr`, this path has been exercised with Elite Dangerous under Proton and OpenComposite or EDVR against Monado's simulated HMD; WiVRn and physical-headset rendering remain unvalidated.
 
@@ -165,6 +165,37 @@ console.log(report.launch.verdict, report.launch.requiredActions);
 The API layer supports one flat quad in Windows x64 D3D11 and D3D12 OpenXR applications. D3D12 uses cross-API shared textures and shared fences on the application's OpenXR command queue. Positive curvature, cross-adapter copying, 32-bit applications, elevated applications, and anti-cheat-protected processes are not supported yet. Per-user API layers are not loaded into elevated OpenXR applications by the Khronos loader.
 
 Runtime selection prefers a direct `XR_EXTX_overlay` session, then the installed and enabled API layer, then OpenVR, then mock. This path is compiled in Windows CI, but real runtime/game validation still requires a Windows VR machine.
+
+#### Experimental cylinder A/B test in Elite Dangerous
+
+The OpenXR API layer can submit the existing world-locked overlay as a 2 m radius
+cylinder on Windows x64 or on Linux x64 with a Vulkan OpenXR host. The game,
+companion, and texture transport are unchanged. This is an opt-in composition
+prototype, not a public API curvature setting.
+
+Install and enable the prototype API layer, then opt in before launching the
+game:
+
+- **Windows:** create an empty `cylinder-prototype.enabled` file beside the
+  layer DLL. This marker only affects Elite Dangerous. The layer logs to
+  `cylinder-prototype.log` beside its DLL.
+- **Linux:** set `ELECTRON_VR_OPENXR_CYLINDER_PROTOTYPE=1` in the **game's**
+  environment, not the companion's. For Elite in Steam, prepend
+  `ELECTRON_VR_OPENXR_CYLINDER_PROTOTYPE=1` to the launch options before
+  `%command%`. The layer logs to the game's standard error. GLX, OpenVR, and
+  the direct OpenXR backend are unchanged.
+
+For an A/B comparison, keep distance neutral and turn off adaptive gaze sizing,
+since hit-testing remains flat. Look for `extension enabled` at startup and
+`cylinder accepted at xrEndFrame` when a visible overlay is submitted. The
+runtime must accept `XR_KHR_composition_layer_cylinder`; otherwise the overlay
+stays flat or returns to flat on the next frame after a rejected submission.
+Remove the marker or environment variable and restart the game to opt out.
+
+On Windows, OBS capture of the cylinder requires cylinder-layer support in
+OBSMirror, proposed in
+[OpenXR-Layer-OBSMirror PR #32](https://github.com/elliotttate/OpenXR-Layer-OBSMirror/pull/32).
+This prototype does not add Linux OBS capture.
 
 ### Position the overlay in VR space
 

@@ -26,6 +26,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -35,15 +36,20 @@
 #include <vector>
 
 #include "../openxr_api_layer_protocol.h"
+#include "cylinder_prototype.h"
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using electron_vr::openxr_layer::CreateInstanceWithCylinderPrototype;
+using electron_vr::openxr_layer::CylinderSubmissionState;
 using electron_vr::openxr_layer::GraphicsApi;
+using electron_vr::openxr_layer::HasEnabledExtension;
 using electron_vr::openxr_layer::HostPresence;
 using electron_vr::openxr_layer::LayerHello;
 using electron_vr::openxr_layer::OverlaySnapshot;
 using electron_vr::openxr_layer::PlacementMode;
+using electron_vr::openxr_layer::SubmitPrototypeOverlay;
 using electron_vr::openxr_layer::TextureTransport;
 using electron_vr::openxr_layer::kHostPresenceMappingPrefix;
 using electron_vr::openxr_layer::kPipeName;
@@ -54,6 +60,38 @@ using electron_vr::openxr_layer::kTextureSlotCount;
 constexpr char kLayerName[] = "XR_APILAYER_ELECTRON_VR_overlay";
 constexpr XrDuration kSwapchainWaitTimeout = 0;
 constexpr DWORD kMutexWaitTimeoutMs = 0;
+
+std::wstring CylinderPrototypeLogPath(const std::string& application_name) {
+  if (application_name != "Elite Dangerous (EDVR)") return {};
+  HMODULE module = nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCWSTR>(&CylinderPrototypeLogPath), &module)) return {};
+  std::wstring path(32768, L'\0');
+  const DWORD length = GetModuleFileNameW(module, path.data(), static_cast<DWORD>(path.size()));
+  if (length == 0 || length >= path.size()) return {};
+  path.resize(length);
+  const auto separator = path.find_last_of(L"\\/");
+  if (separator == std::wstring::npos) return {};
+  path.resize(separator + 1);
+  const DWORD attributes = GetFileAttributesW((path + L"cylinder-prototype.enabled").c_str());
+  if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return {};
+  return path + L"cylinder-prototype.log";
+}
+
+void LogCylinderPrototype(const std::wstring& path, const char* message, XrResult result = XR_SUCCESS) noexcept {
+  char line[256];
+  const int length = std::snprintf(line, sizeof(line), "[electron-vr cylinder] pid=%lu %s result=%d\r\n",
+    static_cast<unsigned long>(GetCurrentProcessId()), message, static_cast<int>(result));
+  if (length <= 0 || static_cast<size_t>(length) >= sizeof(line)) return;
+  OutputDebugStringA(line);
+  HANDLE file = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (file != INVALID_HANDLE_VALUE) {
+    DWORD written = 0;
+    WriteFile(file, line, static_cast<DWORD>(length), &written, nullptr);
+    CloseHandle(file);
+  }
+}
 
 std::wstring HostPresenceMappingName() {
   return std::wstring(kHostPresenceMappingPrefix) + std::to_wstring(GetCurrentProcessId());
@@ -85,6 +123,8 @@ struct InstanceState {
   std::string application_name;
   bool d3d11_enabled = false;
   bool d3d12_enabled = false;
+  std::wstring cylinder_prototype_log_path;
+  bool cylinder_enabled = false;
 };
 
 struct ImportedSlot {
@@ -136,6 +176,7 @@ struct SessionState {
   bool compatible = false;
   bool image_acquired = false;
   bool image_waited = false;
+  CylinderSubmissionState cylinder_submission;
   uint32_t acquired_image_index = 0;
 };
 
@@ -345,14 +386,6 @@ std::shared_ptr<SessionState> FindSession(XrSession session) {
   std::lock_guard<std::mutex> lock(g_state_mutex);
   const auto iterator = g_sessions.find(session);
   return iterator == g_sessions.end() ? nullptr : iterator->second;
-}
-
-bool HasEnabledExtension(const XrInstanceCreateInfo* info, const char* name) {
-  if (info == nullptr || name == nullptr) return false;
-  for (uint32_t index = 0; index < info->enabledExtensionCount; ++index) {
-    if (info->enabledExtensionNames[index] != nullptr && std::strcmp(info->enabledExtensionNames[index], name) == 0) return true;
-  }
-  return false;
 }
 
 const XrGraphicsBindingD3D11KHR* FindD3D11Binding(const XrSessionCreateInfo* info) {
@@ -594,10 +627,9 @@ bool CreateOverlaySwapchain(SessionState& state, const OverlaySnapshot& snapshot
   if (std::find(formats.begin(), formats.end(), desired_format) == formats.end()) return false;
 
   XrSwapchainCreateInfo info{XR_TYPE_SWAPCHAIN_CREATE_INFO};
-  info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
-  if (state.graphics_api == GraphicsApi::kD3D12) {
-    info.usageFlags |= XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
-  }
+  // Capture layers such as OBSMirror use color-attachment usage to identify UI textures.
+  info.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT |
+                    XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
   info.format = desired_format;
   info.sampleCount = 1;
   info.width = snapshot.width;
@@ -605,7 +637,14 @@ bool CreateOverlaySwapchain(SessionState& state, const OverlaySnapshot& snapshot
   info.faceCount = 1;
   info.arraySize = 1;
   info.mipCount = 1;
-  if (XR_FAILED(dispatch.CreateSwapchain(state.session, &info, &state.swapchain))) return false;
+  XrResult result = dispatch.CreateSwapchain(state.session, &info, &state.swapchain);
+  if (state.graphics_api == GraphicsApi::kD3D11 &&
+      (result == XR_ERROR_FEATURE_UNSUPPORTED || result == XR_ERROR_SWAPCHAIN_FORMAT_UNSUPPORTED)) {
+    OutputDebugStringA("electron-vr: color-attachment usage rejected; retrying the D3D11 overlay without it.\n");
+    info.usageFlags &= ~XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+    result = dispatch.CreateSwapchain(state.session, &info, &state.swapchain);
+  }
+  if (XR_FAILED(result)) return false;
 
   uint32_t image_count = 0;
   if (XR_FAILED(dispatch.EnumerateSwapchainImages(state.swapchain, 0, &image_count, nullptr)) || image_count == 0) {
@@ -1058,13 +1097,11 @@ XrResult XRAPI_CALL LayerEndFrame(XrSession session, const XrFrameEndInfo* frame
     quad.size.width = snapshot.size_meters;
     quad.size.height = snapshot.size_meters * static_cast<float>(state->height) / static_cast<float>(state->width);
 
-    std::vector<const XrCompositionLayerBaseHeader*> layers(
-      frame_end_info->layers, frame_end_info->layers + frame_end_info->layerCount);
-    layers.push_back(reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad));
-    XrFrameEndInfo modified = *frame_end_info;
-    modified.layerCount = static_cast<uint32_t>(layers.size());
-    modified.layers = layers.data();
-    return state->instance->dispatch.EndFrame(session, &modified);
+    return SubmitPrototypeOverlay(state->instance->dispatch.EndFrame, session, *frame_end_info, quad,
+      state->instance->cylinder_enabled && snapshot.placement_mode == PlacementMode::kWorld,
+      state->cylinder_submission, [&](const char* message, XrResult result) {
+        LogCylinderPrototype(state->instance->cylinder_prototype_log_path, message, result);
+      });
   } catch (...) {
     const auto state = FindSession(session);
     return state != nullptr ? state->instance->dispatch.EndFrame(session, frame_end_info) : XR_ERROR_RUNTIME_FAILURE;
@@ -1136,9 +1173,15 @@ XrResult XRAPI_CALL LayerCreateApiLayerInstance(
     state->application_name = info->applicationInfo.applicationName;
     state->d3d11_enabled = HasEnabledExtension(info, XR_KHR_D3D11_ENABLE_EXTENSION_NAME);
     state->d3d12_enabled = HasEnabledExtension(info, XR_KHR_D3D12_ENABLE_EXTENSION_NAME);
+    state->cylinder_prototype_log_path = CylinderPrototypeLogPath(state->application_name);
     XrApiLayerCreateInfo downstream_info = *layer_info;
     downstream_info.nextInfo = next->next;
-    const XrResult result = next->nextCreateApiLayerInstance(info, &downstream_info, instance);
+    const XrResult result = state->cylinder_prototype_log_path.empty()
+      ? next->nextCreateApiLayerInstance(info, &downstream_info, instance)
+      : CreateInstanceWithCylinderPrototype(info, *next, downstream_info, instance, state->cylinder_enabled,
+          [&](const char* message, XrResult result) {
+            LogCylinderPrototype(state->cylinder_prototype_log_path, message, result);
+          });
     if (XR_FAILED(result)) return result;
     state->instance = *instance;
     if (!PopulateDispatch(state)) {
